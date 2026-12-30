@@ -1,0 +1,5 @@
+* Fixed crash when starting with no speaker address.
+* Fixed the screen resetting to idle after capture consent — Stop casting now works right away.
+* Failed connections or a disconnected speaker now stop the cast, unmute the phone and show the error.
+* Discovery prefers IPv4 and no longer leaves "searching…" up when nothing is found.
+* Volume-key hint now notes they work while CastBridge is open.
