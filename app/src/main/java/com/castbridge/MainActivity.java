@@ -40,15 +40,25 @@ public class MainActivity extends Activity {
     private LinearLayout devicesBox;
     private AirplayDiscovery discovery;
     private SharedPreferences prefs;
-    private boolean running = false;
     private float d;
     private TextView diagLine;
+    private int shownState = -1;
+    private String shownHost = "";
+    private String shownError = "";
+    private boolean foundAnyDevice = false;
     private final android.os.Handler ui = new android.os.Handler(android.os.Looper.getMainLooper());
+
+    private final Runnable discoveryTimeout = new Runnable() {
+        @Override public void run() {
+            stopDiscovery();
+            if (!foundAnyDevice) status.setText("no AirPlay devices found");
+        }
+    };
 
     private final Runnable diagTick = new Runnable() {
         @Override public void run() {
             if (diagLine != null) {
-                if (CastService.isRunning()) {
+                if (CastService.getState() == CastService.STATE_RUNNING) {
                     long secs = CastService.diagFrames / Math.max(1, CastService.diagRate);
                     diagLine.setText("capture " + CastService.diagRate + " Hz \u00b7 peak "
                             + CastService.takePeak() + " \u00b7 err " + CastService.diagErrors
@@ -57,6 +67,7 @@ public class MainActivity extends Activity {
                     diagLine.setText("");
                 }
             }
+            syncUi();
             ui.postDelayed(this, 1000);
         }
     };
@@ -135,13 +146,19 @@ public class MainActivity extends Activity {
         // --- actions ---
         go = button("Start casting", COL_ACCENT, COL_WHITE, 17, 16);
         go.setOnClickListener(v -> {
-            if (!running) {
-                showDisclosureThenCapture();
-            } else {
+            if (CastService.isActive()) {
+                CastService.markStopping();
                 stopService(new Intent(this, CastService.class));
-                running = false;
-                setRunningUi(false);
+                syncUi();
                 status.setText("stopped");
+            } else {
+                String host = hostField.getText().toString().trim();
+                if (host.isEmpty()) {
+                    status.setText("enter a speaker address or find one first");
+                    hostField.requestFocus();
+                    return;
+                }
+                showDisclosureThenCapture();
             }
         });
         root.addView(go, top(dp(16)));
@@ -176,7 +193,7 @@ public class MainActivity extends Activity {
         volRow.addView(volUpBtn, hr);
         root.addView(volRow);
 
-        TextView hint = text("While casting, the phone's volume keys control the speaker.",
+        TextView hint = text("With CastBridge open, the phone's volume keys control the speaker.",
                 12, COL_DIM, false);
         hint.setPadding(0, dp(18), 0, 0);
         root.addView(hint);
@@ -192,6 +209,7 @@ public class MainActivity extends Activity {
         root.addView(about);
 
         setContentView(scroll);
+        syncUi();
     }
 
     // --- mDNS discovery ---------------------------------------------------
@@ -199,6 +217,7 @@ public class MainActivity extends Activity {
     private void startDiscovery() {
         if (discovery != null) return;
         devicesBox.removeAllViews();
+        foundAnyDevice = false;
         status.setText("searching for AirPlay devices\u2026");
         discovery = new AirplayDiscovery(this, new AirplayDiscovery.Listener() {
             @Override public void onDevice(String name, String host) {
@@ -206,14 +225,18 @@ public class MainActivity extends Activity {
             }
 
             @Override public void onError(String message) {
-                runOnUiThread(() -> status.setText("discovery error: " + message));
+                runOnUiThread(() -> {
+                    stopDiscovery();
+                    status.setText("discovery error: " + message);
+                });
             }
         });
         discovery.start();
-        status.postDelayed(this::stopDiscovery, 15000);
+        ui.postDelayed(discoveryTimeout, 15000);
     }
 
     private void addDeviceRow(String name, String host) {
+        foundAnyDevice = true;
         TextView row = text(name + "  \u2014  " + host, 16, COL_ACCENT, true);
         row.setPadding(0, dp(14), 0, dp(2));
         row.setOnClickListener(v -> {
@@ -229,6 +252,7 @@ public class MainActivity extends Activity {
     }
 
     private void stopDiscovery() {
+        ui.removeCallbacks(discoveryTimeout);
         if (discovery != null) {
             discovery.stop();
             discovery = null;
@@ -317,30 +341,48 @@ public class MainActivity extends Activity {
 
     // --- lifecycle / callbacks ---------------------------------------------
 
+    private void syncUi() {
+        int st = CastService.getState();
+        String host = CastService.getStateHost();
+        String err = CastService.getLastError();
+        if (st == shownState && host.equals(shownHost) && err.equals(shownError)) return;
+        shownState = st;
+        shownHost = host;
+        shownError = err;
+        boolean active = st == CastService.STATE_STARTING || st == CastService.STATE_RUNNING;
+        setRunningUi(active);
+        if (st == CastService.STATE_STARTING) {
+            status.setText("connecting to " + host + "\u2026");
+        } else if (st == CastService.STATE_RUNNING) {
+            status.setText("casting to " + host);
+        } else if (!err.isEmpty()) {
+            status.setText("error: " + err);
+        } else {
+            status.setText("idle");
+        }
+    }
+
     @Override
     protected void onResume() {
         super.onResume();
         muteBtn.setText(CastService.isPhoneMuted() ? "Unmute phone" : "Mute phone");
-        // Sync with the service: after the activity is recreated (rotation,
-        // process restore) while a cast runs, running/g/status would otherwise
-        // show the idle UI while capture is still live.
-        boolean live = CastService.isRunning();
-        if (live != running) {
-            running = live;
-            setRunningUi(live);
-            status.setText(live ? "casting to " + prefs.getString("host", "") : "idle");
-        }
+        // Sync with the service: after onActivityResult (before
+        // onStartCommand runs) and after rotation/process restore, the UI
+        // must reflect STARTING/RUNNING instead of resetting to idle.
+        syncUi();
     }
 
     @Override
     protected void onDestroy() {
         stopDiscovery();
+        ui.removeCallbacks(diagTick);
         super.onDestroy();
     }
 
     @Override
     public boolean onKeyDown(int keyCode, KeyEvent event) {
-        if (running && (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN)) {
+        if (CastService.isActive()
+                && (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN)) {
             CastService.adjustRemoteVolume(keyCode == KeyEvent.KEYCODE_VOLUME_UP ? 5 : -5);
             status.setText("volume: " + CastService.getRemoteVolume());
             return true; // consume — don't change the phone's own volume
@@ -353,15 +395,18 @@ public class MainActivity extends Activity {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode == REQ_CAPTURE && resultCode == RESULT_OK && data != null) {
             String host = hostField.getText().toString().trim();
+            if (host.isEmpty()) {
+                status.setText("enter a speaker address or find one first");
+                return;
+            }
             prefs.edit().putString("host", host).apply();
+            CastService.markStarting(host);
             Intent i = new Intent(this, CastService.class);
             i.putExtra("resultCode", resultCode);
             i.putExtra("data", data);
             i.putExtra("host", host);
             startForegroundService(i);
-            running = true;
-            setRunningUi(true);
-            status.setText("casting to " + host);
+            syncUi();
         } else if (requestCode == REQ_CAPTURE) {
             status.setText("capture consent denied");
         }
