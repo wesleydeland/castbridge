@@ -15,11 +15,72 @@ import android.media.session.MediaSession;
 import android.media.session.PlaybackState;
 import android.media.projection.MediaProjection;
 import android.media.projection.MediaProjectionManager;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 
 public class CastService extends Service {
     static {
         System.loadLibrary("native_sender");
+    }
+
+    // Cast state shared with MainActivity (same process). The service owns
+    // the state; the activity only publishes STARTING before the asynchronous
+    // startForegroundService() delivery.
+    public static final int STATE_IDLE = 0;
+    public static final int STATE_STARTING = 1;
+    public static final int STATE_RUNNING = 2;
+
+    private static volatile int state = STATE_IDLE;
+    private static volatile String stateHost = "";
+    private static volatile String lastError = "";
+    private static final Handler MAIN = new Handler(Looper.getMainLooper());
+
+    public static int getState() {
+        return state;
+    }
+
+    public static String getStateHost() {
+        return stateHost;
+    }
+
+    public static String getLastError() {
+        return lastError;
+    }
+
+    public static boolean isActive() {
+        int s = state;
+        return s == STATE_STARTING || s == STATE_RUNNING;
+    }
+
+    // Called by MainActivity just before startForegroundService(): the
+    // service's onStartCommand runs asynchronously, often after onResume(),
+    // so the UI needs a starting state until the service takes over.
+    public static void markStarting(String host) {
+        stateHost = host == null ? "" : host;
+        lastError = "";
+        state = STATE_STARTING;
+    }
+
+    public static void markStopping() {
+        stateHost = "";
+        state = STATE_IDLE;
+    }
+
+    // Called from native_sender.cpp on the native pump thread when the AirPlay
+    // session fails to start or is closed by the receiver. Stop the service
+    // (which unmutes the phone and removes the notification) and keep the
+    // message for the UI.
+    static void onNativeError(String message) {
+        final String msg = (message == null || message.isEmpty())
+                ? "connection failed" : message;
+        lastError = msg;
+        MAIN.post(() -> {
+            // Ignore a stale callback if a newer start has already cleared it.
+            if (!msg.equals(lastError)) return;
+            CastService svc = instance;
+            if (svc != null) svc.stopSelf();
+        });
     }
 
     private static volatile CastService instance;
@@ -87,7 +148,7 @@ public class CastService extends Service {
     static volatile int diagErrors;
     static volatile long diagFrames;
 
-    static boolean isRunning() { return instance != null; }
+    static boolean isRunning() { return state == STATE_RUNNING; }
 
     static int takePeak() {
         int p = diagPeak;
@@ -97,13 +158,33 @@ public class CastService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        int resultCode = intent.getIntExtra("resultCode", 0);
-        Intent data = intent.getParcelableExtra("data");
-        String host = intent.getStringExtra("host");
-        if (host == null || host.isEmpty() || data == null) {
-            stopSelf();
+        String host = intent == null ? null : intent.getStringExtra("host");
+        host = host == null ? "" : host.trim();
+
+        // Android requires startForeground() within ~5 s of
+        // startForegroundService(), even when the start request turns out to
+        // be invalid and the service stops immediately.
+        NotificationChannel ch = new NotificationChannel(
+                "cast", "Casting", NotificationManager.IMPORTANCE_LOW);
+        NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+        nm.createNotificationChannel(ch);
+        startForeground(1, buildNotification(host, null));
+
+        if (intent == null) {
+            failStart("could not start casting");
             return START_NOT_STICKY;
         }
+        int resultCode = intent.getIntExtra("resultCode", 0);
+        Intent data = intent.getParcelableExtra("data");
+        if (host.isEmpty()) {
+            failStart("enter a speaker address first");
+            return START_NOT_STICKY;
+        }
+        if (data == null) {
+            failStart("capture permission missing");
+            return START_NOT_STICKY;
+        }
+        lastError = "";
 
         // Remote-volume media session: while this session is the active one,
         // the phone's volume keys drive the SPEAKER's volume (the behaviour
@@ -127,23 +208,12 @@ public class CastService extends Service {
                 setCurrentVolume(remoteVolume);
             }
         });
-
-        // Foreground notification (mediaProjection type is declared in the manifest).
-        NotificationChannel ch = new NotificationChannel(
-                "cast", "Casting", NotificationManager.IMPORTANCE_LOW);
-        ((NotificationManager) getSystemService(NOTIFICATION_SERVICE)).createNotificationChannel(ch);
-        Notification n = new Notification.Builder(this, "cast")
-                .setContentTitle("Casting to " + host)
-                .setSmallIcon(R.drawable.ic_notification)
-                .setColor(0xFF5B9DFF)
-                .setStyle(new Notification.MediaStyle().setMediaSession(session.getSessionToken()))
-                .build();
-        startForeground(1, n);
+        nm.notify(1, buildNotification(host, session.getSessionToken()));
 
         MediaProjection mp = ((MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE))
                 .getMediaProjection(resultCode, data);
         if (mp == null) {
-            stopSelf();
+            failStart("could not start capture");
             return START_NOT_STICKY;
         }
         mp.registerCallback(projectionCallback, new android.os.Handler(getMainLooper()));
@@ -161,7 +231,7 @@ public class CastService extends Service {
             record = buildRecord(cfg, rate);
         }
         if (record == null) {
-            stopSelf();
+            failStart("could not start audio capture");
             return START_NOT_STICKY;
         }
         // The device may silently override the requested rate, so tell the
@@ -170,13 +240,19 @@ public class CastService extends Service {
         if (actual > 0) rate = actual;
 
         int rc = nativeStart(host, rate);
-        if (rc != 0) {
-            record.release();
-            record = null;
-            stopSelf();
+        if (rc != 0 || !lastError.isEmpty()) {
+            if (record != null) {
+                record.release();
+                record = null;
+            }
+            failStart(rc == 0 ? null
+                    : (lastError.isEmpty() ? "could not start AirPlay sender" : null));
             return START_NOT_STICKY;
         }
         instance = this;
+        stateHost = host;
+        state = STATE_RUNNING;
+
         nativeSetVolume(remoteVolume);
 
         diagRate = rate;
@@ -188,7 +264,9 @@ public class CastService extends Service {
         thread = new Thread(() -> {
             short[] buf = new short[2048];
             while (!stop) {
-                int got = record.read(buf, 0, buf.length);
+                AudioRecord rec = record;
+                if (rec == null) break;
+                int got = rec.read(buf, 0, buf.length);
                 if (got > 0) {
                     int pk = 0;
                     for (int i = 0; i < got; i++) {
@@ -210,6 +288,26 @@ public class CastService extends Service {
         thread.start();
         if (!phoneMuted) togglePhoneMute();   // mute the phone by default
         return START_NOT_STICKY;
+    }
+
+    private Notification buildNotification(String host, MediaSession.Token token) {
+        Notification.Builder b = new Notification.Builder(this, "cast")
+                .setContentTitle(host.isEmpty() ? "CastBridge" : "Casting to " + host)
+                .setSmallIcon(R.drawable.ic_notification)
+                .setColor(0xFF5B9DFF);
+        if (token != null) {
+            b.setStyle(new Notification.MediaStyle().setMediaSession(token));
+        }
+        return b.build();
+    }
+
+    private void failStart(String message) {
+        if (message != null && !message.isEmpty()) {
+            lastError = message;
+        } else if (lastError.isEmpty()) {
+            lastError = "could not start casting";
+        }
+        stopSelf();
     }
 
     private AudioRecord buildRecord(AudioPlaybackCaptureConfiguration cfg, int rate) {
@@ -261,6 +359,8 @@ public class CastService extends Service {
             phoneMuted = false;
         }
         instance = null;
+        stateHost = "";
+        state = STATE_IDLE;
         super.onDestroy();
     }
 

@@ -16,6 +16,12 @@
     native <methods>;
 }
 
+# native_sender.cpp looks up this static callback with GetStaticMethodID to
+# report a failed connection or receiver hang-up back to the service.
+-keepclassmembers class com.castbridge.CastService {
+    static void onNativeError(java.lang.String);
+}
+
 # Obfuscation is on (R8 default). Keep the source file name and line numbers so
 # a stack trace pasted into a GitHub issue still points at a real line.
 -keepattributes SourceFile,LineNumberTable

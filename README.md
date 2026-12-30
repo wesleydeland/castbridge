@@ -15,8 +15,8 @@ Nothing leaves your local network. No account, no cloud, no telemetry.
 - **Streams any audio app** — music, podcasts, audiobooks, video, calls.
 - **Discovers receivers automatically** over mDNS/Bonjour (`_airplay._tcp`),
   or type an IP address.
-- **Routes your volume keys to the speaker** while casting, with on-screen
-  +/− buttons as a fallback.
+- **Routes your volume keys to the speaker** while CastBridge is open, with
+  on-screen +/− buttons as a fallback.
 - **Mutes the phone speaker** while casting, so you don't hear both.
 - **Works with no host** — everything runs on the phone.
 
@@ -101,9 +101,12 @@ buffering, not something this app adds.
   streaming apps (Netflix and friends) do this by design; no app can capture
   them.
 - One consent tap per casting session (Android's MediaProjection requirement).
-- No automatic reconnect if the receiver drops mid-session — stop and start.
+- No automatic reconnect if the receiver drops mid-session — the app stops the
+  cast, unmutes the phone, and shows the error; start again to reconnect.
 - If another app owns your media session, the volume keys may adjust that app's
   volume instead of the speaker's. Use the on-screen +/− buttons.
+- Receivers that require PTP timing (for example shairport-sync in AirPlay 2
+  mode) are not supported yet; CastBridge offers NTP timing.
 - The capture rate the device actually grants may differ from what was
   requested (44.1 kHz vs 48 kHz); the app reads back the real rate and paces
   the sender to match.

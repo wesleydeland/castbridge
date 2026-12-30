@@ -27,9 +27,45 @@ std::thread* gThread = nullptr;
 std::atomic<bool> gLive{false};
 std::atomic<bool> gDone{false};
 std::atomic<bool> gStopped{false};
+std::atomic<bool> gErrorReported{false};
 std::atomic<int> gWriters{0};
 std::atomic<int> gPendingVolume{-1};
 uint32_t gRate = 44100;
+
+// JNI callback into CastService.onNativeError(String), set up in nativeStart
+// and released in nativeStop.
+JavaVM* gVm = nullptr;
+jclass gServiceClass = nullptr;
+jmethodID gOnNativeError = nullptr;
+
+void reportErrorToJava(const std::string& message) {
+    if (gStopped.load() || !gVm || !gServiceClass || !gOnNativeError) return;
+    JNIEnv* env = nullptr;
+    bool detach = false;
+    jint res = gVm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6);
+    if (res == JNI_EDETACHED) {
+        if (gVm->AttachCurrentThread(&env, nullptr) != JNI_OK) return;
+        detach = true;
+    } else if (res != JNI_OK) {
+        return;
+    }
+    jstring jmsg = env->NewStringUTF(message.c_str());
+    if (jmsg) {
+        env->CallStaticVoidMethod(gServiceClass, gOnNativeError, jmsg);
+        env->DeleteLocalRef(jmsg);
+        if (env->ExceptionCheck()) env->ExceptionClear();
+    }
+    if (detach) gVm->DetachCurrentThread();
+}
+
+void reportSessionError(const std::string& message) {
+    bool expected = false;
+    if (!gErrorReported.compare_exchange_strong(expected, true)) return;
+    gDone = true;
+    const std::string msg = message.empty() ? "connection failed" : message;
+    __android_log_print(ANDROID_LOG_ERROR, "raop", "session error: %s", msg.c_str());
+    reportErrorToJava(msg);
+}
 
 void pumpThread() {
     std::vector<int16_t> scratch(1 << 17);
@@ -65,13 +101,14 @@ void pumpThread() {
 } // namespace
 
 extern "C" JNIEXPORT jint JNICALL
-Java_com_castbridge_CastService_nativeStart(JNIEnv* env, jobject, jstring jhost, jint rate) {
+Java_com_castbridge_CastService_nativeStart(JNIEnv* env, jobject self, jstring jhost, jint rate) {
     if (gSender) return -1;  // also the second-session guard: no re-init while live
     // Reset session state from a previous stop so stop->start works in the
     // same process (the service is stopped and restarted, not killed).
     gStopped = false;
     gDone = false;
     gLive = false;
+    gErrorReported = false;
     gPendingVolume = -1;
     const char* h = env->GetStringUTFChars(jhost, nullptr);
     std::string host = h ? h : "";
@@ -79,19 +116,35 @@ Java_com_castbridge_CastService_nativeStart(JNIEnv* env, jobject, jstring jhost,
     if (host.empty()) return -2;
     gRate = uint32_t(rate);
 
+    // Cache the callback into CastService; failures are reported back to the
+    // Java service so it can stop and show the error instead of staying muted.
+    if (env->GetJavaVM(&gVm) != JNI_OK) return -3;
+    jclass cls = env->GetObjectClass(self);
+    if (!cls) return -3;
+    gServiceClass = static_cast<jclass>(env->NewGlobalRef(cls));
+    env->DeleteLocalRef(cls);
+    if (!gServiceClass) return -3;
+    gOnNativeError = env->GetStaticMethodID(
+            gServiceClass, "onNativeError", "(Ljava/lang/String;)V");
+    if (!gOnNativeError) {
+        env->ExceptionClear();
+        env->DeleteGlobalRef(gServiceClass);
+        gServiceClass = nullptr;
+        return -3;
+    }
+
     RaopEvents events;
     events.launched = [](bool ok, const std::string& err) {
         if (ok) {
             gLive = true;
             __android_log_print(ANDROID_LOG_INFO, "raop", "streaming");
         } else {
-            __android_log_print(ANDROID_LOG_ERROR, "raop", "launch failed: %s", err.c_str());
-            gDone = true;
+            reportSessionError(err.empty() ? "connection failed" : err);
         }
     };
     events.closed = [] {
         __android_log_print(ANDROID_LOG_WARN, "raop", "session closed by receiver");
-        gDone = true;
+        reportSessionError("speaker disconnected");
     };
     RaopLogSink log = [](RaopLogLevel level, const std::string& line) {
         __android_log_print(level == RaopLogLevel::Warn ? ANDROID_LOG_WARN : ANDROID_LOG_INFO,
@@ -111,6 +164,14 @@ Java_com_castbridge_CastService_nativeStart(JNIEnv* env, jobject, jstring jhost,
     gSender->setAuth(RaopDeviceInfo::Auth::HapTransient, true, host,
                      std::string(), std::string());
     gSender->start(host, 7000, "Android cast");
+    if (gDone.load()) {
+        // start() failed synchronously (e.g. UDP bind) and already reported
+        // the error to Java; release what we just allocated.
+        delete gSender; gSender = nullptr;
+        delete gRing; gRing = nullptr;
+        delete gLoop; gLoop = nullptr;
+        return -3;
+    }
     gThread = new std::thread(pumpThread);
     return 0;
 }
@@ -154,7 +215,7 @@ Java_com_castbridge_CastService_nativeSetVolume(JNIEnv*, jobject, jint pct) {
 }
 
 extern "C" JNIEXPORT void JNICALL
-Java_com_castbridge_CastService_nativeStop(JNIEnv*, jobject) {
+Java_com_castbridge_CastService_nativeStop(JNIEnv* env, jobject) {
     gStopped = true;                       // refuse new writers first
     gDone = true;
     if (gThread && gThread->joinable()) gThread->join();  // pump stops first
@@ -167,6 +228,13 @@ Java_com_castbridge_CastService_nativeStop(JNIEnv*, jobject) {
     delete gSender; gSender = nullptr;
     delete gRing; gRing = nullptr;
     delete gLoop; gLoop = nullptr;
+    if (gServiceClass) {
+        env->DeleteGlobalRef(gServiceClass);
+    }
+    gServiceClass = nullptr;
+    gOnNativeError = nullptr;
+    gVm = nullptr;
     gLive = false;
+    gErrorReported = false;
     gStopped = false;
 }

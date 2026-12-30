@@ -5,6 +5,7 @@ import android.net.nsd.NsdManager;
 import android.net.nsd.NsdServiceInfo;
 import android.os.Build;
 
+import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -79,7 +80,24 @@ public class AirplayDiscovery {
     }
 
     private void emit(NsdServiceInfo si) {
-        InetAddress addr = si.getHost();
+        // The native sender is IPv4-only (raop_loop.cpp binds AF_INET), so
+        // prefer an IPv4 address when mDNS returns both families.
+        InetAddress addr = null;
+        if (Build.VERSION.SDK_INT >= 34) {
+            List<InetAddress> addrs = si.getHostAddresses();
+            if (addrs != null) {
+                for (InetAddress a : addrs) {
+                    if (a instanceof Inet4Address) {
+                        addr = a;
+                        break;
+                    }
+                }
+            }
+        }
+        if (addr == null) {
+            InetAddress host = si.getHost();
+            if (host instanceof Inet4Address) addr = host;
+        }
         if (addr == null) return;
         boolean isNew;
         synchronized (emitted) {
