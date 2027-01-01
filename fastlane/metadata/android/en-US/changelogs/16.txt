@@ -1,0 +1,2 @@
+* If audio capture cannot start, the error now shows the reason Android reported instead of a generic message.
+* Failed capture attempts no longer leave an audio policy registered behind them.

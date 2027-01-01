@@ -10,8 +10,8 @@ android {
         applicationId = "com.castbridge"
         minSdk = 29
         targetSdk = 36
-        versionCode = 15
-        versionName = "1.0.5"
+        versionCode = 16
+        versionName = "1.0.6"
         ndk {
             abiFilters += "arm64-v8a"
         }
