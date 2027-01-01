@@ -18,11 +18,16 @@ import android.media.projection.MediaProjectionManager;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.util.Log;
 
 public class CastService extends Service {
     static {
         System.loadLibrary("native_sender");
     }
+
+    private static final String TAG = "CastBridge";
+    // Playback-capture rates to try, in order. Some devices only grant 48 kHz.
+    private static final int[] CAPTURE_RATES = {44100, 48000};
 
     // Cast state shared with MainActivity (same process). The service owns
     // the state; the activity only publishes STARTING before the asynchronous
@@ -225,13 +230,20 @@ public class CastService extends Service {
                 .addMatchingUsage(AudioAttributes.USAGE_GAME)
                 .build();
 
-        record = buildRecord(cfg, rate);
-        if (record == null) { // some devices only allow 48 kHz capture
-            rate = 48000;
-            record = buildRecord(cfg, rate);
+        // Some devices only allow 48 kHz capture. Try every rate, and keep the
+        // first failure reason so the message says WHY capture could not start.
+        StringBuilder captureError = new StringBuilder();
+        for (int captureRate : CAPTURE_RATES) {
+            record = buildRecord(cfg, captureRate, captureError);
+            if (record != null) {
+                rate = captureRate;
+                break;
+            }
         }
         if (record == null) {
-            failStart("could not start audio capture");
+            failStart(captureError.length() == 0
+                    ? "could not start audio capture"
+                    : "could not start audio capture: " + captureError);
             return START_NOT_STICKY;
         }
         // The device may silently override the requested rate, so tell the
@@ -310,22 +322,47 @@ public class CastService extends Service {
         stopSelf();
     }
 
-    private AudioRecord buildRecord(AudioPlaybackCaptureConfiguration cfg, int rate) {
+    /**
+     * Builds one playback-capture AudioRecord at {@code rate}. Returns null
+     * when the device refuses, logging why and appending the first reason to
+     * {@code errorOut} so the UI can show it instead of a bare "failed".
+     */
+    private AudioRecord buildRecord(AudioPlaybackCaptureConfiguration cfg, int rate,
+                                    StringBuilder errorOut) {
+        AudioRecord r = null;
+        String why;
+        String log;
         try {
             AudioFormat fmt = new AudioFormat.Builder()
                     .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                     .setSampleRate(rate)
                     .setChannelMask(AudioFormat.CHANNEL_IN_STEREO)
                     .build();
-            AudioRecord r = new AudioRecord.Builder()
+            r = new AudioRecord.Builder()
                     .setAudioFormat(fmt)
                     .setBufferSizeInBytes(rate * 4)
                     .setAudioPlaybackCaptureConfig(cfg)
                     .build();
-            return r.getState() == AudioRecord.STATE_INITIALIZED ? r : null;
+            if (r != null && r.getState() == AudioRecord.STATE_INITIALIZED) {
+                return r;
+            }
+            why = r == null ? "no AudioRecord returned"
+                    : "not initialized (state " + r.getState() + ")";
+            log = why;
         } catch (Exception e) {
-            return null;
+            // e.g. UnsupportedOperationException "Error: could not register audio policy"
+            String msg = e.getMessage();
+            why = (msg == null || msg.isEmpty()) ? e.getClass().getSimpleName() : msg;
+            log = e.getClass().getSimpleName() + ": " + why;
         }
+        // An unusable record still owns its registered audio policy
+        // (unregisterAudioPolicyOnRelease) — release it instead of leaking it.
+        if (r != null) {
+            try { r.release(); } catch (Exception ignored) {}
+        }
+        Log.w(TAG, "audio capture at " + rate + " Hz failed: " + log);
+        if (errorOut.length() == 0) errorOut.append(why);
+        return null;
     }
 
     @Override
